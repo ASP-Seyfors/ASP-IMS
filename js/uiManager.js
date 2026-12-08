@@ -1344,13 +1344,6 @@ const UIManager = {// GLOBAL CONFIGURATIONS
     }
   },
 
-  toggleDebugConsole() {
-    let fc = document.getElementById('floatingDebugConsoleContainer');
-    if (fc) {
-      fc.style.display = fc.style.display === 'none' ? 'flex' : 'none';
-    }
-  },
-
   _activeRemoteReserve: null,
 
   openRemoteReserveModal(targetRef, displayRef, lot, exp, maxDisplayQty, uomMult, isBundle, shelf) {
