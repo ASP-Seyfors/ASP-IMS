@@ -1,5 +1,6 @@
 const UIManager = {// GLOBAL CONFIGURATIONS
   printTimeout: 1600,
+  
 
   handleSandboxToggle(chkEl) {
     let isChecked = chkEl.checked;
