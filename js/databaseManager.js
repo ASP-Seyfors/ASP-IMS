@@ -288,7 +288,7 @@ const DatabaseManager = {
   handleSubscriberCustomerSelect(val) {
     if (val === "+ Add Customer") {
       let newC = prompt("Enter new Customer name:");
-      if (newC) {
+      if (newC && newC.trim()) {
         let resolvedName = this.resolveAlias(newC, 'customer');
         if (resolvedName.toUpperCase() !== newC.trim().toUpperCase()) {
            alert(`Alias Detected: Auto-correcting "${newC}" to primary account "${resolvedName}"`);
@@ -303,6 +303,11 @@ const DatabaseManager = {
            this.customers.splice(this.customers.length - 1, 0, exactName);
            if (typeof AuthManager !== 'undefined' && !AuthManager.isGuest) {
              localStorage.setItem('asp_wh_customers', JSON.stringify(this.customers));
+             let cleanCustomers = this.customers.filter(c => c && typeof c === 'string' && !c.startsWith("+") && c !== "#ERROR!");
+             fetch(ApiManager.getActiveArchiveUrl(), {
+               method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+               body: JSON.stringify({ action: "DELTA_UPDATE_METADATA", payload: { updates: [], customers: cleanCustomers } })
+             }).catch(e => console.warn("Background customer sync failed."));
            }
         } else {
            exactName = this.customers[existingIdx];
@@ -314,9 +319,11 @@ const DatabaseManager = {
            UIManager.populateCustomerDropdown();
         }
         
-        document.getElementById('subCustomerId').value = exactName;
+        let subSel = document.getElementById('subCustomerId');
+        if (subSel) subSel.value = exactName.toUpperCase();
       } else {
-        document.getElementById('subCustomerId').selectedIndex = 0;
+        let subSel = document.getElementById('subCustomerId');
+        if (subSel) subSel.selectedIndex = 0;
       }
     }
   },
