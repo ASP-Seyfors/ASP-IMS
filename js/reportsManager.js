@@ -1923,7 +1923,22 @@ const ReportsManager = {
       
       if(document.getElementById('subFormat')) document.getElementById('subFormat').value = sub.format || "SMART";
       if(document.getElementById('subFallback')) document.getElementById('subFallback').value = sub.fallback || "SELLERS";
-      if(document.getElementById('subCustomerId')) document.getElementById('subCustomerId').value = sub.customerId || "";
+
+      // --- UPDATED BLOCK: Safely select or inject the linked customer account ---
+      let subCustEl = document.getElementById('subCustomerId');
+      if (subCustEl) {
+          let targetCust = String(sub.customerId || "").trim().toUpperCase();
+          if (targetCust && !Array.from(subCustEl.options).some(o => o.value === targetCust)) {
+              let opt = document.createElement('option');
+              opt.value = targetCust;
+              opt.textContent = targetCust;
+              let addOpt = Array.from(subCustEl.options).find(o => o.value === "+ Add Customer");
+              subCustEl.insertBefore(opt, addOpt || null);
+          }
+          subCustEl.value = targetCust;
+      }
+      // -------------------------------------------------------------------------
+
       if(document.getElementById('subPromoRefs')) document.getElementById('subPromoRefs').value = sub.promoRefs || "";
       if(document.getElementById('subCustomMessage')) document.getElementById('subCustomMessage').value = sub.customMessage || "";
       
@@ -1966,10 +1981,10 @@ const ReportsManager = {
       if (typeof this.toggleSubSendDay === 'function') this.toggleSubSendDay();
   },
 
-  saveSubscriber(event) {
+  async saveSubscriber(event) {
       let btn = event ? event.target : document.activeElement;
-      let origText = btn.textContent;
-      btn.textContent = "⏳ Saving..."; btn.disabled = true;
+      let origText = btn ? btn.textContent : "Save Subscriber";
+      if (btn) { btn.textContent = "⏳ Saving..."; btn.disabled = true; }
 
       let name = document.getElementById('subName').value.trim();
       let email = document.getElementById('subEmail').value.trim();
@@ -1978,13 +1993,14 @@ const ReportsManager = {
       let format = document.getElementById('subFormat') ? document.getElementById('subFormat').value : "SMART";
       let fallback = document.getElementById('subFallback') ? document.getElementById('subFallback').value : "SELLERS";
       let categoryPref = document.getElementById('subCategories').value.trim();
-      let customerId = document.getElementById('subCustomerId') ? document.getElementById('subCustomerId').value : ""; 
+      let customerId = document.getElementById('subCustomerId') ? document.getElementById('subCustomerId').value.trim() : "";
+      if (customerId === "+ Add Customer") customerId = "";
       let promoRefs = document.getElementById('subPromoRefs') ? document.getElementById('subPromoRefs').value.trim() : "";
       let customMessage = document.getElementById('subCustomMessage') ? document.getElementById('subCustomMessage').value.trim() : "";
       
       let ignoreHistory = document.getElementById('subIgnoreHistory') ? document.getElementById('subIgnoreHistory').checked : false;
       let includeBoth = document.getElementById('subIncludeBoth') ? document.getElementById('subIncludeBoth').checked : false;
-      let ignoreFallback = document.getElementById('subIgnoreFallback') ? document.getElementById('subIgnoreFallback').checked : false; // ✨ NEW
+      let ignoreFallback = document.getElementById('subIgnoreFallback') ? document.getElementById('subIgnoreFallback').checked : false;
 
       let sendDay = "";
       if (freq === 'Weekly' || freq === 'Monthly') {
@@ -1994,7 +2010,7 @@ const ReportsManager = {
 
       if (!name || !email) {
           UIManager.showCustomAlert("Error", "Please provide a name and email address.");
-          btn.textContent = origText; btn.disabled = false; 
+          if (btn) { btn.textContent = origText; btn.disabled = false; }
           return;
       }
        
@@ -2002,24 +2018,29 @@ const ReportsManager = {
           name: name, email: email, freq: freq, status: status, 
           categories: categoryPref, format: format, fallback: fallback, customerId: customerId,
           promoRefs: promoRefs, sendDay: sendDay, customMessage: customMessage,
-          ignoreHistory: ignoreHistory, includeBoth: includeBoth, ignoreFallback: ignoreFallback // ✨ Map the new toggles
+          ignoreHistory: ignoreHistory, includeBoth: includeBoth, ignoreFallback: ignoreFallback
       };
 
-      fetch(ApiManager.getActiveArchiveUrl(), {
-          method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ action: "UPDATE_SUBSCRIBER", payload: payload })
-      }).then(() => {
+      try {
+          let res = await fetch(ApiManager.getActiveArchiveUrl(), {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({ action: "UPDATE_SUBSCRIBER", payload: payload })
+          });
+          let result = await res.json();
+          if (result.status !== "success") throw new Error(result.message || "Cloud save failed.");
+
+          // Mark local sync timestamp current so background update check does not wipe local state
+          localStorage.setItem('asp_last_cloud_sync', Date.now().toString());
+
           UIManager.showCustomAlert("Success", `${name} has been updated in the cloud!`);
-          
-          // ✨ NEW: Trigger the master wipe function to reset the entire form for the next entry
           this.clearSubscriberFields();
-          
-          this.loadSubscribers(); 
-      }).catch(err => {
-          UIManager.showCustomAlert("Error", "Failed to save subscriber.");
-      }).finally(() => {
-          btn.textContent = origText; btn.disabled = false;
-      });
+          await this.loadSubscribers();
+      } catch (err) {
+          UIManager.showCustomAlert("Error", "Failed to save subscriber: " + err.message, true);
+      } finally {
+          if (btn) { btn.textContent = origText; btn.disabled = false; }
+      }
   },
 
   filterFlyerItems() {
@@ -2257,6 +2278,7 @@ async function runEthiconUiScan(mode) {
         let tableHtml = `<table style="width:100%; border-collapse:collapse; text-align:left;">
             <tr style="background:#ffebee; border-bottom:2px solid #d32f2f;">
                 <th style="padding:6px; color:#d32f2f;">Discontinued REF</th>
+                <th style="padding:6px; color:#d32f2f;">Ethicon Replacement</th>
                 <th style="padding:6px; color:#d32f2f;">Date Flagged</th>
             </tr>`;
             
