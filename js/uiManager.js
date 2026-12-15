@@ -387,11 +387,17 @@ const UIManager = {// GLOBAL CONFIGURATIONS
         
         let isBundle = f.parentRef && parseInt(f.uomMult, 10) > 1;
         let trueAvail = 0;
+        let parentHasStock = false;
         if (isBundle && typeof DatabaseManager !== 'undefined') {
             trueAvail = DatabaseManager.getTrueAvailability(f);
+            let pSku = DatabaseManager.getCleanParentRef(f).toUpperCase();
+            let pItem = DatabaseManager.db.find(i => DatabaseManager.getItemSku(i) === pSku);
+            if (pItem && ((parseInt(pItem.onHand || pItem.TotalQty, 10) || 0) > 0 || (parseInt(pItem.reservedQty, 10) || 0) > 0)) {
+                parentHasStock = true;
+            }
         }
         
-        return (oh > 0 || res > 0 || trueAvail > 0);
+        return (oh > 0 || res > 0 || trueAvail > 0 || parentHasStock);
     });
 
     if (uniqueFamily.length === 0) {
@@ -551,13 +557,18 @@ const UIManager = {// GLOBAL CONFIGURATIONS
 
              const esc = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 
+             let totalTrackedUnits = 0;
+             let reservedOnTrackedLots = 0;
+
              activeLots.sort((a,b) => new Date(a['EXP DATE']) - new Date(b['EXP DATE'])).forEach(l => {
                let originalQty = parseInt(l['QTY'], 10);
                let displayQty = originalQty;
+               totalTrackedUnits += originalQty;
 
                let lotStr = String(l['LOT'] || '').toUpperCase().trim();
                let expStr = normExp(l['EXP DATE']);
                let reservedOnLot = allocatedByLot[`${lotStr}|${expStr}`] || 0;
+               reservedOnTrackedLots += Math.min(originalQty, reservedOnLot);
                let unreservedUnits = Math.max(0, originalQty - reservedOnLot);
                let unreservedDisplayQty = unreservedUnits;
                
@@ -575,7 +586,7 @@ const UIManager = {// GLOBAL CONFIGURATIONS
                    }
                }
                
-               if (displayQty > 0) {
+               if (displayQty > 0 || unreservedDisplayQty > 0) {
                    let actionCell = '';
                    if (canRemoteReserve && unreservedDisplayQty > 0) {
                        let displayRefName = famItem.displayAlias ? famItem.displayAlias : ref;
@@ -594,6 +605,31 @@ const UIManager = {// GLOBAL CONFIGURATIONS
                      </tr>`;
                }
              });
+
+             // Fallback row for valid physical stock without Lot/Exp tracking in EXP_TRACK (e.g. non-expiring instruments like 71111579)
+             if (!isBundle) {
+               let untrackedTotal = Math.max(0, dbOnHand - totalTrackedUnits);
+               if (untrackedTotal > 0) {
+                 let reservedUntracked = Math.max(allocatedByLot['|'] || 0, Math.max(0, dbReserved - reservedOnTrackedLots));
+                 let untrackedAvail = Math.max(0, untrackedTotal - reservedUntracked);
+                 let displayRefName = famItem.displayAlias ? famItem.displayAlias : ref;
+                 let actionCell = '';
+                 if (canRemoteReserve && untrackedAvail > 0) {
+                   actionCell = `<button onclick="UIManager.openRemoteReserveModal('${esc(targetRefForLots)}', '${esc(displayRefName)}', 'NO_LOT', 'NO_EXP', ${untrackedAvail}, 1, false, '${esc(shelf)}')" style="background:#f57f17; color:#fff; border:none; padding:3px 7px; border-radius:4px; font-size:0.72rem; font-weight:700; cursor:pointer; white-space:nowrap;">🚩 Reserve</button>`;
+                 } else if (canRemoteReserve) {
+                   actionCell = `<span style="font-size:0.7rem; color:#888; font-style:italic;">Reserved</span>`;
+                 }
+
+                 lotRows += `
+                   <tr style="border-bottom:1px solid var(--border-color, #eee);">
+                     <td style="padding:4px; color:var(--text-main, #555); font-style:italic;">No Lot</td>
+                     <td style="padding:4px; color:var(--text-main, #555); font-style:italic;">No Exp</td>
+                     <td style="padding:4px; text-align:center; font-weight:bold; color:var(--heading-color, #0277bd);">${untrackedAvail}${reservedUntracked > 0 ? ` <span style="font-size:0.7rem; color:#888; font-weight:normal;">(${untrackedTotal})</span>` : ''}</td>
+                     <td style="padding:4px; text-align:right; font-size:0.75rem; color:var(--text-main, #555); font-weight:bold;">${shelf}</td>
+                     ${canRemoteReserve ? `<td style="padding:4px; text-align:right;">${actionCell}</td>` : ''}
+                   </tr>`;
+               }
+             }
 
              let emptyMessage = isBundle
                ? `<div style="font-size:0.8rem; color:var(--text-main, #777); font-style:italic; padding:10px;">Insufficient matching Lot/Exp combinations to formulate a complete sealed Box.</div>`
@@ -1379,9 +1415,17 @@ const UIManager = {// GLOBAL CONFIGURATIONS
 
     let custSelect = document.getElementById('remoteReserveCustomer');
     if (custSelect && typeof DatabaseManager !== 'undefined') {
-      let validCusts = (DatabaseManager.customers || []).filter(c => c && !c.startsWith('+') && c !== '#ERROR!');
+      let validCusts = (DatabaseManager.customers || [])
+        .filter(c => c && !c.startsWith('+') && c !== '#ERROR!')
+        .sort((a, b) => a.localeCompare(b));
       custSelect.innerHTML = `<option value="">-- Select Customer --</option>` +
-        validCusts.map(c => `<option value="${c}">${c}</option>`).join('');
+        validCusts.map(c => `<option value="${c}">${c}</option>`).join('') +
+        `<option value="+ Add Customer">+ Add Customer</option>`;
+      custSelect.onchange = function() {
+        if (typeof DatabaseManager !== 'undefined' && typeof DatabaseManager.handleRemoteReserveCustomerSelect === 'function') {
+          DatabaseManager.handleRemoteReserveCustomerSelect(this.value);
+        }
+      };
     }
 
     let orderEl = document.getElementById('remoteReserveOrder');
@@ -1414,7 +1458,7 @@ const UIManager = {// GLOBAL CONFIGURATIONS
     let rawOrder = document.getElementById('remoteReserveOrder') ? document.getElementById('remoteReserveOrder').value.trim() : '';
     let qty = parseInt(document.getElementById('remoteReserveQty') ? document.getElementById('remoteReserveQty').value : '0', 10) || 0;
 
-    if (!customer) { alert("Please select a Customer Account."); return; }
+    if (!customer || customer === '+ Add Customer') { alert("Please select a Customer Account."); return; }
     if (qty <= 0 || qty > ctx.maxDisplayQty) {
       alert(`Please enter a quantity between 1 and ${ctx.maxDisplayQty}.`);
       return;
@@ -1425,7 +1469,7 @@ const UIManager = {// GLOBAL CONFIGURATIONS
     if (btn) { btn.innerHTML = '⏳ Reserving...'; btn.disabled = true; }
 
     try {
-      let cleanOrder = rawOrder.replace(/^PO#?\s+/i, '').trim();
+      let cleanOrder = rawOrder.replace(/^PO(?:#\s*|\s+|(?=\d))/i, '').trim();
       let totalEaches = qty * ctx.uomMult;
       let sessId = 'RR-' + Date.now();
       let now = new Date();
@@ -1482,6 +1526,7 @@ const UIManager = {// GLOBAL CONFIGURATIONS
 
       if (typeof SessionManager !== 'undefined' && typeof SessionManager.fetchAllocationsFromCloud === 'function') {
         await SessionManager.fetchAllocationsFromCloud();
+        localStorage.setItem('asp_last_cloud_sync', Date.now().toString());
       }
 
       let reservedDesc = ctx.isBundle ? `${qty} box(es) (${totalEaches} units)` : `${totalEaches} unit(s)`;
