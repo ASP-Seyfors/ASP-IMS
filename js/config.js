@@ -1,6 +1,6 @@
 // ASP IMS - GLOBAL ENVIRONMENT CONFIGURATION
 // ASP IMS - GLOBAL ENVIRONMENT CONFIGURATION
-const BASE_APP_VERSION = "7.2.9";
+const BASE_APP_VERSION = "7.3.0";
 
 let ENV_CONFIG = {};
 const currentUrl = window.location.href.toUpperCase();
