@@ -127,7 +127,7 @@ const SessionManager = {
 
   async fetchAllocationsFromCloud() {
     try {
-      let res = await fetch(`${this.getActiveArchiveUrl()}?action=GET_ALLOCATIONS`);
+      let res = await fetch(`${this.getActiveArchiveUrl()}?action=GET_ALLOCATIONS&t=${Date.now()}`);
       let data = await res.json();
       if (data.status === "success" && data.allocations) {
         let allocMap = {};
