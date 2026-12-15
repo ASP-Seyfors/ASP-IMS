@@ -258,29 +258,39 @@ const DatabaseManager = {
   handleItemCustomerSelect(val) {
     if (val === "+ Add Customer") {
       let newC = prompt("Enter new Customer name:");
-      if (newC) {
+      if (newC && newC.trim()) {
         let resolvedName = this.resolveAlias(newC, 'customer');
-        let exactName = newC.trim();
-        
+        if (resolvedName.toUpperCase() !== newC.trim().toUpperCase()) {
+           alert(`Alias Detected: Auto-correcting "${newC}" to primary account "${resolvedName}"`);
+           newC = resolvedName;
+        }
+
         let upperList = this.customers.map(c => c.toUpperCase());
-        if (!upperList.includes(exactName.toUpperCase())) {
-           // Insert right before "+ Add Customer"
+        let existingIdx = upperList.indexOf(newC.trim().toUpperCase());
+        let exactName = newC.trim();
+
+        if (existingIdx === -1) {
            this.customers.splice(this.customers.length - 1, 0, exactName);
-           localStorage.setItem('asp_wh_customers', JSON.stringify(this.customers));
-           
-           // ✨ Push to Google Sheet immediately
-           let cleanCustomers = this.customers.filter(c => !c.startsWith("+") && c !== "#ERROR!");
-           fetch(ApiManager.getActiveArchiveUrl(), {
-             method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-             body: JSON.stringify({ action: "SYNC_LOCAL_DB", payload: { customers: cleanCustomers } })
-           }).catch(e => console.warn("Background customer sync failed."));
+           if (typeof AuthManager !== 'undefined' && !AuthManager.isGuest) {
+             localStorage.setItem('asp_wh_customers', JSON.stringify(this.customers));
+             let cleanCustomers = this.customers.filter(c => c && typeof c === 'string' && !c.startsWith("+") && c !== "#ERROR!");
+             fetch(ApiManager.getActiveArchiveUrl(), {
+               method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+               body: JSON.stringify({ action: "DELTA_UPDATE_METADATA", payload: { updates: [], customers: cleanCustomers } })
+             }).catch(e => console.warn("Background customer sync failed."));
+           }
+        } else {
+           exactName = this.customers[existingIdx];
         }
         
         this.populatePartners();
         this.populateItemCustomerSelect();
-        document.getElementById('itemCustomerSelect').value = exactName;
+        if (typeof UIManager !== 'undefined' && typeof UIManager.populateCustomerDropdown === 'function') {
+           UIManager.populateCustomerDropdown();
+        }
+        if (document.getElementById('itemCustomerSelect')) document.getElementById('itemCustomerSelect').value = exactName;
       } else {
-        document.getElementById('itemCustomerSelect').selectedIndex = 0;
+        if (document.getElementById('itemCustomerSelect')) document.getElementById('itemCustomerSelect').selectedIndex = 0;
       }
     }
   },
@@ -329,6 +339,58 @@ const DatabaseManager = {
     }
   },
 
+  // Handles the + Add Customer prompt explicitly for Quick Lookup Remote Reserve
+  handleRemoteReserveCustomerSelect(val) {
+    if (val === "+ Add Customer") {
+      let newC = prompt("Enter new Customer name:");
+      if (newC && newC.trim()) {
+        let resolvedName = this.resolveAlias(newC, 'customer');
+        if (resolvedName.toUpperCase() !== newC.trim().toUpperCase()) {
+           alert(`Alias Detected: Auto-correcting "${newC}" to primary account "${resolvedName}"`);
+           newC = resolvedName;
+        }
+
+        let upperList = this.customers.map(c => c.toUpperCase());
+        let existingIdx = upperList.indexOf(newC.trim().toUpperCase());
+        let exactName = newC.trim();
+
+        if (existingIdx === -1) {
+           this.customers.splice(this.customers.length - 1, 0, exactName);
+           if (typeof AuthManager !== 'undefined' && !AuthManager.isGuest) {
+             localStorage.setItem('asp_wh_customers', JSON.stringify(this.customers));
+             let cleanCustomers = this.customers.filter(c => c && typeof c === 'string' && !c.startsWith("+") && c !== "#ERROR!");
+             fetch(ApiManager.getActiveArchiveUrl(), {
+               method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+               body: JSON.stringify({ action: "DELTA_UPDATE_METADATA", payload: { updates: [], customers: cleanCustomers } })
+             }).catch(e => console.warn("Background customer sync failed."));
+           }
+        } else {
+           exactName = this.customers[existingIdx];
+        }
+
+        this.populatePartners();
+        this.populateItemCustomerSelect();
+        if (typeof UIManager !== 'undefined' && typeof UIManager.populateCustomerDropdown === 'function') {
+           UIManager.populateCustomerDropdown();
+        }
+
+        let rrSel = document.getElementById('remoteReserveCustomer');
+        if (rrSel) {
+          let validCusts = (this.customers || [])
+            .filter(c => c && !c.startsWith('+') && c !== '#ERROR!')
+            .sort((a, b) => a.localeCompare(b));
+          rrSel.innerHTML = `<option value="">-- Select Customer --</option>` +
+            validCusts.map(c => `<option value="${c}">${c}</option>`).join('') +
+            `<option value="+ Add Customer">+ Add Customer</option>`;
+          rrSel.value = exactName;
+        }
+      } else {
+        let rrSel = document.getElementById('remoteReserveCustomer');
+        if (rrSel) rrSel.selectedIndex = 0;
+      }
+    }
+  },
+
   handlePartnerSelect(val, type) {
     if (val === "+ Add Supplier") {
       let newS = prompt("Enter new Supplier/Vendor name:");
@@ -363,30 +425,36 @@ const DatabaseManager = {
       }
     } else if (val === "+ Add Customer") {
       let newC = prompt("Enter new Customer name:");
-      if (newC) {
+      if (newC && newC.trim()) {
         let resolvedName = this.resolveAlias(newC, 'customer');
         if (resolvedName.toUpperCase() !== newC.trim().toUpperCase()) {
            alert(`Alias Detected: Auto-correcting "${newC}" to primary account "${resolvedName}"`);
            newC = resolvedName;
         }
-        let exactName = newC.trim();
-        
+
         let upperList = this.customers.map(c => c.toUpperCase());
-        if (!upperList.includes(exactName.toUpperCase())) {
-           // Insert right before "+ Add Customer"
+        let existingIdx = upperList.indexOf(newC.trim().toUpperCase());
+        let exactName = newC.trim();
+
+        if (existingIdx === -1) {
            this.customers.splice(this.customers.length - 1, 0, exactName);
            if (typeof AuthManager !== 'undefined' && !AuthManager.isGuest) {
              localStorage.setItem('asp_wh_customers', JSON.stringify(this.customers));
+             let cleanCustomers = this.customers.filter(c => c && typeof c === 'string' && !c.startsWith("+") && c !== "#ERROR!");
+             fetch(ApiManager.getActiveArchiveUrl(), {
+               method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+               body: JSON.stringify({ action: "DELTA_UPDATE_METADATA", payload: { updates: [], customers: cleanCustomers } })
+             }).catch(e => console.warn("Background customer sync failed."));
            }
-           let cleanCustomers = this.customers.filter(c => !c.startsWith("+") && c !== "#ERROR!");
-           fetch(ApiManager.getActiveArchiveUrl(), {
-             method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-             body: JSON.stringify({ action: "SYNC_LOCAL_DB", payload: { customers: cleanCustomers } })
-           }).catch(e => console.warn("Background customer sync failed."));
+        } else {
+           exactName = this.customers[existingIdx];
         }
         
         this.populatePartners();
         this.populateItemCustomerSelect();
+        if (typeof UIManager !== 'undefined' && typeof UIManager.populateCustomerDropdown === 'function') {
+           UIManager.populateCustomerDropdown();
+        }
         if (document.getElementById('customerSelect')) document.getElementById('customerSelect').value = exactName;
       } else {
         if (document.getElementById('customerSelect')) document.getElementById('customerSelect').selectedIndex = 0;
