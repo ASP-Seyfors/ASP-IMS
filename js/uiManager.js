@@ -190,15 +190,23 @@ const UIManager = {// GLOBAL CONFIGURATIONS
                 `;
             });
 
+            let escCust = String(cust || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+            let canManageBin = !(typeof AuthManager !== 'undefined' && (AuthManager.isGuest || (AuthManager.currentUser && AuthManager.currentUser.role === 'SALES')));
+
             // Wrap the customer's data in a collapsible accordion details block
             contentHtml += `
                 <details style="background:#f9f9f9; border:1px solid #e0e0e0; border-radius:4px; margin-bottom:8px; padding:6px;">
-                    <summary style="cursor:pointer; font-weight:bold; display:flex; justify-content:space-between; align-items:center; outline:none;">
+                    <summary style="cursor:pointer; font-weight:bold; display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; outline:none;">
                         <span style="color:#0277bd; display:flex; align-items:center; gap:6px;"><i data-lucide="folder" style="width:16px; height:16px;"></i> ${cust}</span>
-                        <div style="display:flex; align-items:center; gap:8px;">
-                            <span class="badge-info" style="background:#f57f17; color:#fff;">${totalItems} Units</span>${(AuthManager.currentUser && AuthManager.currentUser.role === 'SALES') ? '' : `<button class="btn-small" style="background-color:#d32f2f; color:#fff; padding:2px 8px;" onclick="SessionManager.openUnreserveModal('${cust}')">Un-Reserve</button>`}
+                        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                            <span class="badge-info" style="background:#f57f17; color:#fff;">${totalItems} Units</span>
+                            ${canManageBin ? `
+                              <button class="btn-small" style="background-color:#2e7d32; color:#fff; padding:2px 8px;" onclick="event.preventDefault(); event.stopPropagation(); SessionManager.openShipReservedModal('${escCust}')" title="Pack & Ship Reserved Items">📦 Ship</button>
+                              <button class="btn-small" style="background-color:#0277bd; color:#fff; padding:2px 8px;" onclick="event.preventDefault(); event.stopPropagation(); SessionManager.openTransferReserveModal('${escCust}')" title="Reassign to Another Customer">🔁 Transfer</button>
+                              <button class="btn-small" style="background-color:#d32f2f; color:#fff; padding:2px 8px;" onclick="event.preventDefault(); event.stopPropagation(); SessionManager.openUnreserveModal('${escCust}')">Un-Reserve</button>
+                            ` : ''}
                         </div>
-                      </summary>
+                    </summary>
                     <div style="padding-top:8px; margin-top:6px; border-top:2px solid #0277bd;">
                         ${rowsHtml}
                     </div>
@@ -1556,7 +1564,8 @@ const UIManager = {// GLOBAL CONFIGURATIONS
     }
 
     let allocations = JSON.parse(localStorage.getItem('asp_allocations') || '{}');
-    let pendingItems = [];
+    let groupedByCustomer = {};
+    let totalPendingCount = 0;
 
     Object.keys(allocations).sort().forEach(cust => {
       if (cust.toUpperCase() === 'ASP DAMAGED INVENTORY') return;
@@ -1569,22 +1578,27 @@ const UIManager = {// GLOBAL CONFIGURATIONS
             let dbItem = (typeof DatabaseManager !== 'undefined' && Array.isArray(DatabaseManager.db))
               ? DatabaseManager.db.find(i => DatabaseManager.getItemSku(i) === String(ref).toUpperCase().trim())
               : null;
-            pendingItems.push({
+            if (!groupedByCustomer[cust]) groupedByCustomer[cust] = { totalQty: 0, items: [] };
+            let q = parseInt(det.qty, 10) || 0;
+            groupedByCustomer[cust].totalQty += q;
+            groupedByCustomer[cust].items.push({
               cust: cust,
               ref: ref,
               orderNum: det.orderNum || '',
               lot: det.lot || 'NO_LOT',
               exp: det.exp || 'NO_EXP',
-              qty: parseInt(det.qty, 10) || 0,
+              qty: q,
               sessionId: det.sessionId || '',
               shelf: (dbItem && dbItem.shelf) ? dbItem.shelf : 'Unassigned'
             });
+            totalPendingCount++;
           }
         });
       });
     });
 
-    if (pendingItems.length === 0) {
+    let customerKeys = Object.keys(groupedByCustomer).sort();
+    if (customerKeys.length === 0) {
       hub.style.display = 'none';
       listEl.innerHTML = '';
       if (countEl) countEl.textContent = '0';
@@ -1592,35 +1606,90 @@ const UIManager = {// GLOBAL CONFIGURATIONS
     }
 
     hub.style.display = 'block';
-    if (countEl) countEl.textContent = String(pendingItems.length);
+    if (countEl) countEl.textContent = `${totalPendingCount} (${customerKeys.length} Cust)`;
 
     let isSalesOnly = (typeof AuthManager !== 'undefined' && AuthManager.currentUser && AuthManager.currentUser.role === 'SALES');
     const esc = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 
-    listEl.innerHTML = pendingItems.map(item => `
-      <div style="background:var(--card-bg, #fff); border:1px solid #ffcc80; border-radius:6px; padding:10px 12px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-        <div style="font-size:0.84rem; line-height:1.4;">
-          <div>
-            <strong style="color:#0277bd;">${item.cust}</strong>
-            ${item.orderNum ? `<span style="color:#555; font-weight:600;"> · Order: ${item.orderNum}</span>` : ''}
+    listEl.innerHTML = customerKeys.map(cust => {
+      let group = groupedByCustomer[cust];
+      let itemRowsHtml = group.items.map(item => `
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 4px; border-top:1px dashed var(--border-color, #e0e0e0); flex-wrap:wrap;">
+          <div style="font-size:0.82rem; line-height:1.35;">
+            <div>
+              <strong style="color:var(--heading-color, #00796b);">${item.ref}</strong>  | 
+              <strong>Qty:</strong> ${item.qty}  | 
+              <strong>Shelf:</strong> <span style="color:#0277bd; font-weight:700;">${item.shelf}</span>
+              ${item.orderNum ? `<span style="color:#555; font-weight:600;"> · Order: ${item.orderNum}</span>` : ''}
+            </div>
+            <div style="font-size:0.75rem; color:#666;">Lot: ${item.lot}  |  Exp: ${item.exp}</div>
           </div>
-          <div>
-            <strong style="color:var(--heading-color, #00796b);">${item.ref}</strong> &nbsp;|&nbsp;
-            <strong>Qty:</strong> ${item.qty} &nbsp;|&nbsp;
-            <strong>Shelf:</strong> <span style="color:#0277bd; font-weight:700;">${item.shelf}</span>
-          </div>
-          <div style="font-size:0.76rem; color:#666;">Lot: ${item.lot} &nbsp;|&nbsp; Exp: ${item.exp}</div>
+          ${isSalesOnly
+            ? `<span class="badge-info" style="background:#fff3e0; color:#e65100; border:1px solid #ffcc80; font-size:0.72rem; padding:3px 7px;">⏳ Pending Pull</span>`
+            : `<button class="btn-saas-primary" style="width:auto; margin-top:0; padding:5px 10px; font-size:0.75rem; background:#2e7d32; white-space:nowrap;" onclick="UIManager.confirmBinPull('${esc(item.cust)}', '${esc(item.ref)}', '${esc(item.lot)}', '${esc(item.exp)}', '${esc(item.orderNum)}', '${esc(item.sessionId)}', ${item.qty}, this)">✅ Pulled</button>`
+          }
         </div>
-        ${isSalesOnly
-          ? `<span class="badge-info" style="background:#fff3e0; color:#e65100; border:1px solid #ffcc80; font-size:0.75rem; padding:4px 8px;">⏳ Awaiting Warehouse Pull</span>`
-          : `<button class="btn-saas-primary" style="width:auto; margin-top:0; padding:7px 12px; font-size:0.8rem; background:#2e7d32; white-space:nowrap;" onclick="UIManager.confirmBinPull('${esc(item.cust)}', '${esc(item.ref)}', '${esc(item.lot)}', '${esc(item.exp)}', '${esc(item.orderNum)}', '${esc(item.sessionId)}', ${item.qty}, this)">✅ Pulled to Bin</button>`
-        }
-      </div>
-    `).join('');
+      `).join('');
+
+      let pullAllBtn = (!isSalesOnly && group.items.length > 1)
+        ? `<button class="btn-saas-primary" style="width:auto; margin-top:0; padding:4px 10px; font-size:0.74rem; background:#1b5e20; white-space:nowrap;" onclick="event.preventDefault(); event.stopPropagation(); UIManager.confirmAllCustomerBinPulls('${esc(cust)}', this)">✅ Pull All (${group.items.length})</button>`
+        : '';
+
+      return `
+        <details open style="background:var(--card-bg, #fff); border:1px solid #ffcc80; border-radius:6px; padding:8px 10px;">
+          <summary style="cursor:pointer; display:flex; justify-content:space-between; align-items:center; gap:8px; list-style:none; font-weight:700;">
+            <span style="color:#0277bd; font-size:0.88rem;">📂 ${cust} <span style="font-weight:600; color:#e65100; font-size:0.78rem;">(${group.items.length} item${group.items.length > 1 ? 's' : ''} · ${group.totalQty} units)</span></span>
+            ${pullAllBtn}
+          </summary>
+          <div style="margin-top:6px;">
+            ${itemRowsHtml}
+          </div>
+        </details>
+      `;
+    }).join('');
+  },
+
+  async confirmAllCustomerBinPulls(cust, btnEl) {
+    let origText = btnEl ? btnEl.innerHTML : '✅ Pull All';
+    if (btnEl) { btnEl.innerHTML = '⏳ Updating...'; btnEl.disabled = true; }
+
+    try {
+      let userName = (typeof AuthManager !== 'undefined' && AuthManager.currentUser) ? AuthManager.currentUser.name : 'Warehouse Operator';
+      let activeUrl = (typeof ApiManager !== 'undefined') ? ApiManager.getActiveArchiveUrl() : SessionManager.getActiveArchiveUrl();
+
+      let res = await fetch(activeUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: "MARK_ALLOCATION_PULLED",
+          payload: {
+            customerName: cust,
+            pullAllForCustomer: true,
+            userName: userName
+          }
+        })
+      });
+      let data = await res.json();
+      if (data.status !== "success") throw new Error(data.message || "Could not confirm bin pulls.");
+
+      if (typeof SessionManager !== 'undefined' && typeof SessionManager.fetchAllocationsFromCloud === 'function') {
+        await SessionManager.fetchAllocationsFromCloud();
+      } else {
+        this.renderPendingBinPulls();
+      }
+
+      let binModal = document.getElementById('binViewerModal');
+      if (binModal && binModal.style.display === 'flex') {
+        this.openBinViewerModal();
+      }
+    } catch (err) {
+      alert("Bin Pull Update Failed: " + err.message);
+      if (btnEl) { btnEl.innerHTML = origText; btnEl.disabled = false; }
+    }
   },
 
   async confirmBinPull(cust, ref, lot, exp, orderNum, sessionId, qty, btnEl) {
-    let origText = btnEl ? btnEl.innerHTML : '✅ Pulled to Bin';
+    let origText = btnEl ? btnEl.innerHTML : '✅ Pulled';
     if (btnEl) { btnEl.innerHTML = '⏳ Updating...'; btnEl.disabled = true; }
 
     try {
