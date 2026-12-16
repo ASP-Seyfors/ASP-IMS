@@ -740,36 +740,114 @@ const ReportsManager = {
     return `TRUE|QTY:${cleanQty}|PRICE:${cleanPrice}`;
   },
 
-  _getLotExpSummaryForItem(item) {
+  _analyzeMpItemExpiration(item) {
     let expTrack = (typeof DatabaseManager !== 'undefined' && Array.isArray(DatabaseManager.expTrack)) ? DatabaseManager.expTrack : [];
     let isBundle = item.parentRef && (parseInt(item.uomMult, 10) || 1) > 1;
     let lookupRef = isBundle ? DatabaseManager.getCleanParentRef(item).toUpperCase() : String(item.ref || item.sku || '').toUpperCase().trim();
     let uom = parseInt(item.uomMult, 10) || 1;
+    let parentItem = isBundle
+      ? (DatabaseManager.db || []).find(p => DatabaseManager.getItemSku(p) === lookupRef)
+      : item;
+
+    let rawTotal = parentItem ? Math.max(0, parseInt(parentItem.onHand, 10) || 0) : 0;
+    let rawAvail = parentItem ? Math.max(0, rawTotal - (parseInt(parentItem.reservedQty, 10) || 0)) : 0;
+    let liveAvail = DatabaseManager.getTrueAvailability(item);
+
+    const pad = (n) => String(n).padStart(2, '0');
+    let now = new Date();
+    let todayYMD = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    let sixM = new Date(now.getFullYear(), now.getMonth() + 6, now.getDate());
+    let sixMonthsYMD = `${sixM.getFullYear()}-${pad(sixM.getMonth() + 1)}-${pad(sixM.getDate())}`;
+
+    const normYMD = (val) => {
+      let s = String(val || '').trim();
+      if (!s || s === 'N/A' || s === 'NA' || s === 'NO_EXP') return '';
+      if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.substring(0, 10);
+      let d = new Date(s);
+      if (isNaN(d.getTime())) return '';
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    };
 
     let buckets = {};
     expTrack.forEach(r => {
       if (String(r[0] || '').toUpperCase().trim() === lookupRef) {
-        let lot = r[1] || 'N/A';
-        let exp = r[2] || 'N/A';
+        let lot = String(r[1] || 'N/A').trim();
+        let expYmd = normYMD(r[2]);
         let q = parseInt(r[3], 10) || 0;
         if (q > 0) {
-          let key = `${lot}|${exp}`;
-          if (!buckets[key]) buckets[key] = { lot, exp, qty: 0 };
+          let key = `${lot}|${expYmd || 'NO_EXP'}`;
+          if (!buckets[key]) buckets[key] = { lot, exp: expYmd, qty: 0 };
           buckets[key].qty += q;
         }
       }
     });
 
-    let list = [];
-    Object.values(buckets).forEach(b => {
-      if (isBundle) {
-        let boxes = Math.floor(b.qty / uom);
-        if (boxes > 0) list.push(`Lot: ${b.lot} (Exp: ${b.exp}) — ${boxes} Box(es)`);
-      } else {
-        list.push(`Lot: ${b.lot} (Exp: ${b.exp}) — ${b.qty} ea`);
-      }
-    });
-    return list.length > 0 ? list.join('<br>') : '<span style="opacity:0.6;">No active lot breakdown</span>';
+    let totalTrackedUnits = 0;
+    let goodUnits = 0;
+    let goodBoxes = 0;
+    let expiredUnits = 0;
+    let shortUnits = 0;
+    let lotLines = [];
+
+    Object.values(buckets)
+      .sort((a, b) => (a.exp || '9999-99-99').localeCompare(b.exp || '9999-99-99'))
+      .forEach(b => {
+        totalTrackedUnits += b.qty;
+        let displayCount = isBundle ? Math.floor(b.qty / uom) : b.qty;
+        let unitTxt = isBundle ? `${displayCount} Box(es)` : `${b.qty} ea`;
+
+        if (b.exp && b.exp < todayYMD) {
+          expiredUnits += b.qty;
+          lotLines.push(`<span style="color:#ef5350; font-weight:700;">🚨 EXPIRED: Lot ${b.lot} (${b.exp}) — ${b.qty} ea</span>`);
+        } else if (b.exp && b.exp <= sixMonthsYMD) {
+          shortUnits += b.qty;
+          lotLines.push(`<span style="color:#ffa726; text-decoration:line-through;" title="Excluded from external listings (<6 months)">Lot ${b.lot} (${b.exp}) — ${b.qty} ea</span> <span style="color:#ffa726; font-size:0.68rem; font-weight:700;">(<6m Excluded)</span>`);
+        } else {
+          goodUnits += b.qty;
+          if (isBundle) goodBoxes += Math.floor(b.qty / uom);
+          if (!isBundle || displayCount > 0) {
+            lotLines.push(`Lot: ${b.lot} (Exp: ${b.exp || 'No Exp'}) — ${unitTxt}`);
+          }
+        }
+      });
+
+    let undatedUnits = !isBundle ? Math.max(0, rawTotal - totalTrackedUnits) : 0;
+    let undatedAvail = !isBundle ? Math.min(liveAvail, undatedUnits) : 0;
+    if (undatedAvail > 0) {
+      lotLines.push(`<span style="color:#90a4ae; font-weight:600;">📋 Usage-Tracked / No Exp — ${undatedAvail} ea</span>`);
+    }
+
+    // Strict >6m dated eligible availability
+    let datedEligibleAvail = 0;
+    if (isBundle) {
+      datedEligibleAvail = Math.min(liveAvail, goodBoxes);
+    } else {
+      let maxSellableDated = Math.max(0, liveAvail - undatedAvail);
+      datedEligibleAvail = Math.min(maxSellableDated, goodUnits);
+      // If item has both good dated stock and undated stock, ensure datedEligibleAvail reflects goodUnits capped by liveAvail
+      datedEligibleAvail = Math.min(liveAvail, goodUnits);
+    }
+
+    let totalEligibleAvail = Math.min(liveAvail, datedEligibleAvail + undatedAvail);
+    let isUsageTrackedOnly = (undatedAvail > 0 && datedEligibleAvail === 0);
+
+    return {
+      liveAvail: liveAvail,
+      datedEligibleAvail: datedEligibleAvail,
+      undatedAvail: undatedAvail,
+      eligibleAvail: totalEligibleAvail,
+      expiredUnits: expiredUnits,
+      shortUnits: shortUnits,
+      hasExpired: expiredUnits > 0,
+      hasShort: shortUnits > 0,
+      hasUndated: undatedAvail > 0,
+      isUsageTrackedOnly: isUsageTrackedOnly,
+      lotHtml: lotLines.length > 0 ? lotLines.join('<br>') : '<span style="opacity:0.6;">No active lot breakdown</span>'
+    };
+  },
+
+  _getLotExpSummaryForItem(item) {
+    return this._analyzeMpItemExpiration(item).lotHtml;
   },
 
   _getMarketplaceDataset(platform) {
@@ -780,7 +858,9 @@ const ReportsManager = {
     let flagProp = platform === 'REVMED' ? 'onRevMed' : (platform === 'DOTMED' ? 'onDotMed' : 'onVetcove');
     let priceProp = platform === 'REVMED' ? 'revMedPrice' : (platform === 'DOTMED' ? 'dotMedPrice' : 'vetcovePrice');
 
+    let expiredShort = [];
     let needsListing = [];
+    let noExpItems = [];
     let qtyChanged = [];
     let priceChanged = [];
     let activeCatalog = [];
@@ -791,17 +871,14 @@ const ReportsManager = {
       if (!ref) return;
 
       let isBundle = item.parentRef && (parseInt(item.uomMult, 10) || 1) > 1;
-      // Skip base Each row if its Box variant is flagged "Sell As Box Only"
       if (!isBundle && hiddenParents.has(ref)) return;
 
-      let liveAvail = DatabaseManager.getTrueAvailability(item);
+      let expInfo = this._analyzeMpItemExpiration(item);
       let platformPriceNum = parseMoney(item[priceProp]);
       let fallbackPriceNum = parseMoney(item.price);
       let effectivePriceNum = platformPriceNum > 0 ? platformPriceNum : fallbackPriceNum;
       let hasDedicatedPlatformPrice = platformPriceNum > 0;
-
       let state = this._parseMpStamp(item[flagProp]);
-      let lotHtml = this._getLotExpSummaryForItem(item);
 
       let rowObj = {
         item: item,
@@ -812,27 +889,48 @@ const ReportsManager = {
         gtin: item.gtin || '',
         isBundle: isBundle,
         uomMult: parseInt(item.uomMult, 10) || 1,
-        liveAvail: liveAvail,
+        liveAvail: expInfo.eligibleAvail, // Strict >6m (or usage-tracked) target qty for external sites
+        rawLiveAvail: expInfo.liveAvail,
+        datedEligibleAvail: expInfo.datedEligibleAvail,
+        undatedAvail: expInfo.undatedAvail,
+        hasExpired: expInfo.hasExpired,
+        hasShort: expInfo.hasShort,
+        hasUndated: expInfo.hasUndated,
+        isUsageTrackedOnly: expInfo.isUsageTrackedOnly,
+        expiredUnits: expInfo.expiredUnits,
+        shortUnits: expInfo.shortUnits,
         effectivePriceNum: effectivePriceNum,
         hasDedicatedPlatformPrice: hasDedicatedPlatformPrice,
         listed: state.listed,
         syncedQty: state.syncedQty,
         syncedPrice: state.syncedPrice,
-        lotHtml: lotHtml
+        lotHtml: expInfo.lotHtml
       };
 
+      // Dedicated No Exp / Usage-Tracked queue for in-stock undated instruments
+      if (expInfo.hasUndated && expInfo.undatedAvail > 0) {
+        noExpItems.push(rowObj);
+      }
+
       if (!state.listed) {
-        if (liveAvail > 0) needsListing.push(rowObj);
+        // Only show in "Not Listed (>6m)" if it has dated stock > 6 months (usage-tracked-only items live in No Exp tab)
+        if (expInfo.datedEligibleAvail > 0) {
+          needsListing.push(rowObj);
+        }
       } else {
         activeCatalog.push(rowObj);
-        // Flag Qty Changed if:
-        // 1) Item is Listed on the site AND liveAvail is now 0 (Sold out / needs removal!), OR
-        // 2) A syncedQty stamp exists and differs from liveAvail
-        if ((liveAvail === 0 && (state.syncedQty === null || state.syncedQty > 0)) ||
-            (state.syncedQty !== null && state.syncedQty !== liveAvail)) {
+
+        // Alert if a confirmed listed item has ANY expired or <6m lot
+        if (expInfo.hasExpired || expInfo.hasShort) {
+          expiredShort.push(rowObj);
+        }
+
+        // Flag Qty Changed strictly against eligible (>6m / undated) qty so receiving <6m stock never inflates qty!
+        if ((rowObj.liveAvail === 0 && (state.syncedQty === null || state.syncedQty > 0)) ||
+            (state.syncedQty !== null && state.syncedQty !== rowObj.liveAvail)) {
           qtyChanged.push(rowObj);
         }
-        // Flag Price Changed if a syncedPrice stamp exists and differs from effectivePriceNum
+
         if (state.syncedPrice !== null && Math.abs(state.syncedPrice - effectivePriceNum) >= 0.01) {
           priceChanged.push(rowObj);
         }
@@ -840,12 +938,14 @@ const ReportsManager = {
     });
 
     const sortFn = (a, b) => a.mfr.localeCompare(b.mfr) || a.ref.localeCompare(b.ref);
+    expiredShort.sort((a, b) => (b.hasExpired ? 1 : 0) - (a.hasExpired ? 1 : 0) || a.liveAvail - b.liveAvail || sortFn(a, b));
     needsListing.sort(sortFn);
-    qtyChanged.sort((a, b) => a.liveAvail - b.liveAvail || sortFn(a, b)); // Sold-out (0) items first!
+    noExpItems.sort(sortFn);
+    qtyChanged.sort((a, b) => a.liveAvail - b.liveAvail || sortFn(a, b));
     priceChanged.sort(sortFn);
     activeCatalog.sort(sortFn);
 
-    return { needsListing, qtyChanged, priceChanged, activeCatalog };
+    return { expiredShort, needsListing, noExpItems, qtyChanged, priceChanged, activeCatalog };
   },
 
   openMarketplacePortal(platform = 'REVMED', queue = 'needs_listing') {
@@ -866,6 +966,15 @@ const ReportsManager = {
     this.renderMarketplacePortal();
   },
 
+  _getQueueListFromData(data, q) {
+    if (q === 'expired_short') return data.expiredShort;
+    if (q === 'needs_listing') return data.needsListing;
+    if (q === 'no_exp') return data.noExpItems;
+    if (q === 'qty_changed') return data.qtyChanged;
+    if (q === 'price_changed') return data.priceChanged;
+    return data.activeCatalog;
+  },
+
   renderMarketplacePortal() {
     let p = this.activeMpPlatform;
     ['REVMED', 'DOTMED', 'VETCOVE'].forEach(tab => {
@@ -879,19 +988,43 @@ const ReportsManager = {
     });
 
     let data = this._getMarketplaceDataset(p);
+
+    // Top Red Alert Banner whenever confirmed listings have Expired or <6m lots
+    let alertBanner = document.getElementById('mpExpiredAlertBanner');
+    if (alertBanner) {
+      if (data.expiredShort.length > 0) {
+        let expCount = data.expiredShort.filter(r => r.hasExpired).length;
+        let shortCount = data.expiredShort.filter(r => !r.hasExpired && r.hasShort).length;
+        alertBanner.style.display = 'flex';
+        alertBanner.innerHTML = `
+          <div>
+            <strong>🚨 ${p} Listing Alert:</strong>
+            ${expCount > 0 ? `<strong>${expCount}</strong> listed item(s) have <strong>EXPIRED</strong> stock` : ''}
+            ${expCount > 0 && shortCount > 0 ? ' and ' : ''}
+            ${shortCount > 0 ? `<strong>${shortCount}</strong> listed item(s) are within <strong>6 months</strong>` : ''}.
+          </div>
+          <button class="btn-saas-primary" style="width:auto; margin-top:0; padding:5px 10px; font-size:0.75rem; background:#c62828;" onclick="ReportsManager.switchMarketplaceQueue('expired_short')">Review Now</button>
+        `;
+      } else {
+        alertBanner.style.display = 'none';
+      }
+    }
+
     let qTabs = document.getElementById('mpQueueTabs');
     if (qTabs) {
       const makeTab = (key, label, count, color) => {
         let isAct = this.activeMpQueue === key;
-        return `<button class="btn-saas-secondary" style="padding:8px 6px; font-size:0.78rem; font-weight:700; border-color:${isAct ? color : 'var(--border-color)'}; background:${isAct ? 'rgba(38,166,154,0.16)' : 'transparent'};" onclick="ReportsManager.switchMarketplaceQueue('${key}')">
-          ${label} <span style="background:${color}; color:#fff; padding:1px 6px; border-radius:10px; font-size:0.72rem; margin-left:4px;">${count}</span>
+        return `<button class="btn-saas-secondary" style="padding:8px 6px; font-size:0.76rem; font-weight:700; border-color:${isAct ? color : 'var(--border-color)'}; background:${isAct ? 'rgba(38,166,154,0.16)' : 'transparent'};" onclick="ReportsManager.switchMarketplaceQueue('${key}')">
+          ${label} <span style="background:${color}; color:#fff; padding:1px 6px; border-radius:10px; font-size:0.7rem; margin-left:3px;">${count}</span>
         </button>`;
       };
       qTabs.innerHTML =
-        makeTab('needs_listing', '🆕 Not Listed (In-Stock)', data.needsListing.length, '#0288d1') +
+        makeTab('expired_short', '🚨 Expired / <6m', data.expiredShort.length, data.expiredShort.length > 0 ? '#c62828' : '#546e7a') +
+        makeTab('needs_listing', '🆕 Not Listed (>6m)', data.needsListing.length, '#0288d1') +
+        makeTab('no_exp', '📋 No Exp / Usage', data.noExpItems.length, '#607d8b') +
         makeTab('qty_changed', '📉 Qty Changed / Sold', data.qtyChanged.length, data.qtyChanged.length > 0 ? '#e65100' : '#546e7a') +
         makeTab('price_changed', '💲 Price Changed', data.priceChanged.length, data.priceChanged.length > 0 ? '#8e24aa' : '#546e7a') +
-        makeTab('active_catalog', '📋 Active on Site', data.activeCatalog.length, '#2e7d32');
+        makeTab('active_catalog', '✅ Active on Site', data.activeCatalog.length, '#2e7d32');
     }
 
     this.renderMarketplaceTable();
@@ -901,7 +1034,7 @@ const ReportsManager = {
     let p = this.activeMpPlatform;
     let q = this.activeMpQueue;
     let data = this._getMarketplaceDataset(p);
-    let list = q === 'needs_listing' ? data.needsListing : (q === 'qty_changed' ? data.qtyChanged : (q === 'price_changed' ? data.priceChanged : data.activeCatalog));
+    let list = this._getQueueListFromData(data, q);
 
     let searchVal = (document.getElementById('mpSearchInput') ? document.getElementById('mpSearchInput').value : '').toLowerCase().trim();
     if (searchVal) {
@@ -923,9 +1056,9 @@ const ReportsManager = {
       <tr>
         <th style="padding:8px; text-align:left;">MFR / REF</th>
         <th style="padding:8px; text-align:left;">Description & GTIN</th>
-        <th style="padding:8px; text-align:left;">Active Lots & Exp (FEFO)</th>
+        <th style="padding:8px; text-align:left;">Active Lots & Exp (>6m Eligible)</th>
         <th style="padding:8px; text-align:center;">${priceColTitle}</th>
-        <th style="padding:8px; text-align:center;">Warehouse Avail</th>
+        <th style="padding:8px; text-align:center;">Eligible Site Qty</th>
         <th style="padding:8px; text-align:center;">Action</th>
       </tr>
     `;
@@ -941,10 +1074,15 @@ const ReportsManager = {
     list.forEach(r => {
       let safeRef = r.ref.replace(/'/g, "\\'");
       let qtyBadge = '';
-      if (q === 'qty_changed') {
+      if (q === 'qty_changed' || q === 'expired_short') {
         let prevStr = r.syncedQty !== null ? r.syncedQty : 'Listed';
         let color = r.liveAvail === 0 ? '#ef5350' : '#ffa726';
-        let statusNote = r.liveAvail === 0 ? '<div style="font-size:0.7rem; color:#ef5350; font-weight:800;">SOLD OUT — ZERO ON SITE</div>' : '';
+        let statusNote = '';
+        if (r.liveAvail === 0) {
+          statusNote = `<div style="font-size:0.7rem; color:#ef5350; font-weight:800;">${r.hasExpired ? 'EXPIRED — REMOVE FROM SITE' : (r.hasShort ? 'SHORT-DATED (<6M) — REMOVE' : 'SOLD OUT — ZERO ON SITE')}</div>`;
+        } else if (r.hasExpired || r.hasShort) {
+          statusNote = `<div style="font-size:0.68rem; color:#ffa726; font-weight:700;">Exclude ${r.expiredUnits + r.shortUnits} short/exp ea</div>`;
+        }
         qtyBadge = `<div style="font-weight:800; color:${color};">${prevStr} ➔ ${r.liveAvail}</div>${statusNote}`;
       } else {
         qtyBadge = `<span style="font-weight:800; font-size:0.95rem; color:${r.liveAvail > 0 ? '#66bb6a' : '#ef5350'};">${r.liveAvail}</span> ${r.isBundle ? `<div style="font-size:0.7rem; opacity:0.75;">Box of ${r.uomMult}</div>` : ''}`;
@@ -959,9 +1097,9 @@ const ReportsManager = {
       }
 
       let actionBtns = '';
-      if (q === 'needs_listing') {
+      if (q === 'needs_listing' || (q === 'no_exp' && !r.listed)) {
         actionBtns = `<button class="btn-saas-primary" style="margin:0; padding:6px 10px; font-size:0.75rem; background:#0288d1;" onclick="ReportsManager.markItemMarketplaceSynced('${safeRef}', true)">+ Mark Listed</button>`;
-      } else if (q === 'qty_changed' || q === 'price_changed') {
+      } else if (q === 'expired_short' || q === 'qty_changed' || q === 'price_changed') {
         let btnLabel = r.liveAvail === 0 ? '✓ Delist / Zeroed' : '✓ Confirm Updated';
         let shouldStayListed = r.liveAvail > 0;
         actionBtns = `<button class="btn-saas-primary" style="margin:0; padding:6px 10px; font-size:0.75rem; background:${r.liveAvail === 0 ? '#c62828' : '#2e7d32'};" onclick="ReportsManager.markItemMarketplaceSynced('${safeRef}', ${shouldStayListed})">${btnLabel}</button>`;
@@ -1008,10 +1146,10 @@ const ReportsManager = {
     if (!setListed) {
       dbItem[flagProp] = "FALSE";
     } else {
-      let liveAvail = DatabaseManager.getTrueAvailability(dbItem);
+      let eligibleAvail = this._analyzeMpItemExpiration(dbItem).eligibleAvail;
       let pPrice = parseMoney(dbItem[priceProp]);
       let effPrice = pPrice > 0 ? pPrice : parseMoney(dbItem.price);
-      dbItem[flagProp] = this._buildMpStamp(liveAvail, effPrice);
+      dbItem[flagProp] = this._buildMpStamp(eligibleAvail, effPrice);
     }
 
     localStorage.setItem('asp_wh_db', JSON.stringify(DatabaseManager.db));
@@ -1031,10 +1169,10 @@ const ReportsManager = {
     let p = this.activeMpPlatform;
     let q = this.activeMpQueue;
     let data = this._getMarketplaceDataset(p);
-    let list = q === 'needs_listing' ? data.needsListing : (q === 'qty_changed' ? data.qtyChanged : (q === 'price_changed' ? data.priceChanged : data.activeCatalog));
+    let list = this._getQueueListFromData(data, q);
 
     if (list.length === 0) return;
-    if (!confirm(`Mark all ${list.length} item(s) in this ${p} queue as synced with their current warehouse quantities and prices?`)) return;
+    if (!confirm(`Mark all ${list.length} item(s) in this ${p} queue as synced with their current eligible (>6m) quantities and prices?`)) return;
 
     let flagProp = p === 'REVMED' ? 'onRevMed' : (p === 'DOTMED' ? 'onDotMed' : 'onVetcove');
     let priceProp = p === 'REVMED' ? 'revMedPrice' : (p === 'DOTMED' ? 'dotMedPrice' : 'vetcovePrice');
@@ -1043,7 +1181,7 @@ const ReportsManager = {
     let updatedItems = [];
     list.forEach(r => {
       let dbItem = r.item;
-      if (r.liveAvail <= 0 && q === 'qty_changed') {
+      if (r.liveAvail <= 0 && (q === 'qty_changed' || q === 'expired_short')) {
         dbItem[flagProp] = "FALSE";
       } else {
         let pPrice = parseMoney(dbItem[priceProp]);
@@ -1070,7 +1208,7 @@ const ReportsManager = {
     let p = this.activeMpPlatform;
     let q = this.activeMpQueue;
     let data = this._getMarketplaceDataset(p);
-    let list = q === 'needs_listing' ? data.needsListing : (q === 'qty_changed' ? data.qtyChanged : (q === 'price_changed' ? data.priceChanged : data.activeCatalog));
+    let list = this._getQueueListFromData(data, q);
 
     if (list.length === 0) {
       alert("No items in the current queue to print.");
@@ -1078,7 +1216,9 @@ const ReportsManager = {
     }
 
     let queueTitle = {
-      'needs_listing': 'New In-Stock Items Not Listed Yet',
+      'expired_short': 'Listed Items Expired or Under 6 Months (Action Required)',
+      'needs_listing': 'New In-Stock Items Not Listed Yet (> 6 Months)',
+      'no_exp': 'Usage-Tracked / No Expiration Date Items',
       'qty_changed': 'Quantity Changes & Sold Items To Adjust',
       'price_changed': 'Price Updates Needed',
       'active_catalog': 'All Active Marketplace Listings'
@@ -1105,13 +1245,13 @@ const ReportsManager = {
           <th>Description & GTIN</th>
           <th>Active Lots & Exp</th>
           <th class="ctr">Site Price</th>
-          <th class="ctr">Target Qty</th>
+          <th class="ctr">Eligible Qty</th>
         </tr>
       </thead>
       <tbody>`;
 
     list.forEach(r => {
-      let qtyText = (q === 'qty_changed' && r.syncedQty !== null) ? `${r.syncedQty} ➔ <strong>${r.liveAvail}</strong>` : `<strong>${r.liveAvail}</strong>`;
+      let qtyText = ((q === 'qty_changed' || q === 'expired_short') && r.syncedQty !== null) ? `${r.syncedQty} ➔ <strong>${r.liveAvail}</strong>` : `<strong>${r.liveAvail}</strong>`;
       let priceText = (q === 'price_changed' && r.syncedPrice !== null) ? `$${r.syncedPrice.toFixed(2)} ➔ <strong>$${r.effectivePriceNum.toFixed(2)}</strong>` : `$${r.effectivePriceNum.toFixed(2)}`;
       html += `<tr>
         <td class="ctr">☐</td>
