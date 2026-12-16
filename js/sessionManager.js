@@ -2113,6 +2113,393 @@ const SessionManager = {
               btn.disabled = false;
           }
       }
+  },
+
+  // Shared Select All / Deselect All helper for Bin Action modals
+  toggleAllChecklist(containerId, checked) {
+    let container = document.getElementById(containerId);
+    if (!container) return;
+    container.querySelectorAll('input[type="checkbox"]').forEach(chk => { chk.checked = !!checked; });
+  },
+
+  // Handles "+ Add Customer" directly inside the Transfer Reserved dropdown
+  handleTransferCustomerSelect(val) {
+    if (val !== "+ Add Customer") return;
+    let newC = prompt("Enter new Customer name:");
+    let sel = document.getElementById('transferDestCustomer');
+    if (newC && newC.trim()) {
+      let resolvedName = (typeof DatabaseManager !== 'undefined') ? DatabaseManager.resolveAlias(newC, 'customer') : newC.trim();
+      if (resolvedName.toUpperCase() !== newC.trim().toUpperCase()) {
+        alert(`Alias Detected: Auto-correcting "${newC}" to primary account "${resolvedName}"`);
+        newC = resolvedName;
+      }
+      let exactName = newC.trim();
+      if (typeof DatabaseManager !== 'undefined') {
+        let upperList = DatabaseManager.customers.map(c => c.toUpperCase());
+        let existingIdx = upperList.indexOf(exactName.toUpperCase());
+        if (existingIdx === -1) {
+          DatabaseManager.customers.splice(DatabaseManager.customers.length - 1, 0, exactName);
+          if (typeof AuthManager !== 'undefined' && !AuthManager.isGuest) {
+            localStorage.setItem('asp_wh_customers', JSON.stringify(DatabaseManager.customers));
+            let cleanCustomers = DatabaseManager.customers.filter(c => c && typeof c === 'string' && !c.startsWith("+") && c !== "#ERROR!");
+            fetch(ApiManager.getActiveArchiveUrl(), {
+              method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({ action: "DELTA_UPDATE_METADATA", payload: { updates: [], customers: cleanCustomers } })
+            }).catch(e => console.warn("Background customer sync failed."));
+          }
+        } else {
+          exactName = DatabaseManager.customers[existingIdx];
+        }
+        DatabaseManager.populatePartners();
+        DatabaseManager.populateItemCustomerSelect();
+        if (typeof UIManager !== 'undefined' && typeof UIManager.populateCustomerDropdown === 'function') {
+          UIManager.populateCustomerDropdown();
+        }
+      }
+      if (sel) {
+        let validCusts = (typeof DatabaseManager !== 'undefined' ? DatabaseManager.customers : [])
+          .filter(c => c && !c.startsWith('+') && c !== '#ERROR!')
+          .sort((a, b) => a.localeCompare(b));
+        sel.innerHTML = `<option value="">-- Select Destination Customer --</option>` +
+          validCusts.map(c => `<option value="${c}">${c}</option>`).join('') +
+          `<option value="+ Add Customer">+ Add Customer</option>`;
+        sel.value = exactName;
+      }
+    } else if (sel) {
+      sel.selectedIndex = 0;
+    }
+  },
+
+  // TRANSFER RESERVED STOCK BETWEEN CUSTOMERS
+  openTransferReserveModal(custName) {
+    if (!custName) return;
+    let binModal = document.getElementById('binViewerModal');
+    if (binModal) binModal.style.display = 'none';
+
+    let targetKey = custName.toUpperCase();
+    let allocations = JSON.parse(localStorage.getItem('asp_allocations')) || {};
+    let custAllocs = allocations[targetKey];
+
+    if (!custAllocs || Object.keys(custAllocs).length === 0) {
+      UIManager.showCustomAlert("Notice", `There are no items currently reserved for ${targetKey}.`);
+      return;
+    }
+
+    document.getElementById('transferSourceCustomer').innerText = targetKey;
+    let container = document.getElementById('transferChecklistContainer');
+    let html = '';
+
+    Object.keys(custAllocs).sort().forEach(ref => {
+      let itemData = custAllocs[ref];
+      let dbItem = DatabaseManager.db.find(i => (i.sku || i.ref || '').toUpperCase() === ref.toUpperCase()) || { desc: "Unknown Item" };
+      if (itemData && Array.isArray(itemData.details)) {
+        itemData.details.forEach(det => {
+          if ((parseInt(det.qty, 10) || 0) > 0) {
+            html += `
+              <div class="transfer-item-row" style="display:flex; justify-content:space-between; align-items:center; padding:8px; border-bottom:1px solid #eee; gap:8px;">
+                <label style="display:flex; align-items:center; gap:8px; cursor:pointer; flex:1;">
+                  <input type="checkbox" class="transfer-chk" data-ref="${ref}" data-lot="${det.lot || ''}" data-exp="${det.exp || ''}" data-order="${det.orderNum || ''}" data-session="${det.sessionId || ''}" data-max="${det.qty}">
+                  <div>
+                    <strong style="color:#0277bd;">${ref}</strong> (Max: ${det.qty})${det.orderNum ? ` <span style="font-size:0.75rem; color:#555;">· Order: ${det.orderNum}</span>` : ''}<br>
+                    <span style="font-size:0.78rem; color: var(--text-main);">Lot: ${det.lot || 'N/A'} | Exp: ${det.exp || 'N/A'}</span><br>
+                    <span style="font-size:0.76rem; color: var(--text-main); opacity:0.8;">${dbItem.desc}</span>
+                  </div>
+                </label>
+                <div style="display:flex; flex-direction:column; align-items:center;">
+                  <label style="font-size:0.68rem; font-weight:bold; color:#555;">Move Qty</label>
+                  <input type="number" value="${det.qty}" min="1" max="${det.qty}" style="width:68px; padding:5px; text-align:center; border:1px solid #ccc; border-radius:4px; font-weight:bold; color:#0277bd;">
+                </div>
+              </div>`;
+          }
+        });
+      }
+    });
+
+    container.innerHTML = html || '<div style="text-align:center; padding:12px; color:#777;">No transferable lots found.</div>';
+
+    let destSel = document.getElementById('transferDestCustomer');
+    if (destSel && typeof DatabaseManager !== 'undefined') {
+      let validCusts = (DatabaseManager.customers || [])
+        .filter(c => c && !c.startsWith('+') && c !== '#ERROR!' && c.toUpperCase() !== 'ASP DAMAGED INVENTORY')
+        .sort((a, b) => a.localeCompare(b));
+      destSel.innerHTML = `<option value="">-- Select Destination Customer --</option>` +
+        validCusts.map(c => `<option value="${c}">${c}</option>`).join('') +
+        `<option value="+ Add Customer">+ Add Customer</option>`;
+    }
+
+    let orderEl = document.getElementById('transferDestOrder');
+    if (orderEl) orderEl.value = '';
+    let pullChk = document.getElementById('chkTransferQueuePull');
+    if (pullChk) pullChk.checked = true;
+
+    document.getElementById('modalTransferReserve').style.display = 'flex';
+  },
+
+  async processTransferReserve(event) {
+    let btn = event ? event.target : document.getElementById('btnProcessTransferReserve');
+    let origText = btn ? btn.innerHTML : '🔁 Process Transfer';
+
+    let sourceCustomer = document.getElementById('transferSourceCustomer') ? document.getElementById('transferSourceCustomer').innerText.trim().toUpperCase() : '';
+    let destCustomer = document.getElementById('transferDestCustomer') ? document.getElementById('transferDestCustomer').value.trim() : '';
+    let destOrderNum = document.getElementById('transferDestOrder') ? document.getElementById('transferDestOrder').value.trim() : '';
+    let queueBinPull = document.getElementById('chkTransferQueuePull') ? document.getElementById('chkTransferQueuePull').checked : true;
+
+    let checkboxes = document.querySelectorAll('.transfer-chk:checked');
+    if (checkboxes.length === 0) {
+      UIManager.showCustomAlert("Notice", "Please select at least one item to transfer.");
+      return;
+    }
+    if (!destCustomer || destCustomer === '+ Add Customer') {
+      UIManager.showCustomAlert("Notice", "Please select a Destination Customer.");
+      return;
+    }
+    if (destCustomer.toUpperCase() === sourceCustomer && !destOrderNum) {
+      UIManager.showCustomAlert("Notice", "Destination Customer is the same as the current customer. Choose a different customer or enter a new Order #.");
+      return;
+    }
+
+    let items = [];
+    checkboxes.forEach(chk => {
+      let maxQty = parseInt(chk.getAttribute('data-max'), 10) || 0;
+      let rowWrapper = chk.closest('.transfer-item-row');
+      let qtyInput = rowWrapper ? rowWrapper.querySelector('input[type="number"]') : null;
+      let moveQty = qtyInput ? parseInt(qtyInput.value, 10) : maxQty;
+      if (isNaN(moveQty) || moveQty <= 0) return;
+      if (moveQty > maxQty) moveQty = maxQty;
+
+      items.push({
+        ref: chk.getAttribute('data-ref'),
+        lot: chk.getAttribute('data-lot') || '',
+        exp: chk.getAttribute('data-exp') || '',
+        orderNum: chk.getAttribute('data-order') || '',
+        sessionId: chk.getAttribute('data-session') || '',
+        qty: moveQty
+      });
+    });
+
+    if (items.length === 0) return;
+    if (btn) { btn.innerHTML = '⏳ Transferring...'; btn.disabled = true; }
+
+    try {
+      let userName = (typeof AuthManager !== 'undefined' && AuthManager.currentUser) ? AuthManager.currentUser.name : (this.currentUserName || 'Operator');
+      let res = await fetch(ApiManager.getActiveArchiveUrl(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: "TRANSFER_ALLOCATION",
+          payload: {
+            sourceCustomer: sourceCustomer,
+            destCustomer: destCustomer,
+            destOrderNum: destOrderNum,
+            queueBinPull: queueBinPull,
+            userName: userName,
+            items: items
+          }
+        })
+      });
+
+      let data = await res.json();
+      if (data.status !== "success") throw new Error(data.message || "Transfer failed.");
+
+      await this.fetchAllocationsFromCloud();
+      localStorage.setItem('asp_last_cloud_sync', Date.now().toString());
+      document.getElementById('modalTransferReserve').style.display = 'none';
+
+      UIManager.showCustomAlert(
+        "Transfer Complete",
+        `✅ Transferred <strong>${items.length} item(s)</strong> from <strong>${sourceCustomer}</strong> to <strong>${data.destCustomer || destCustomer}</strong>.${queueBinPull ? '<br><br>📦 Queued in <em>Pending Warehouse Bin Pulls</em> so the physical box is moved to the new bin.' : ''}`
+      );
+
+      if (typeof UIManager !== 'undefined' && typeof UIManager.openBinViewerModal === 'function') {
+        UIManager.openBinViewerModal();
+      }
+    } catch (err) {
+      UIManager.showCustomAlert("Transfer Error", err.message, true);
+    } finally {
+      if (btn) { btn.innerHTML = origText; btn.disabled = false; }
+    }
+  },
+
+  // SHIP RESERVED ITEMS DIRECTLY TO SUMMARY SCREEN
+  openShipReservedModal(custName) {
+    if (!custName) return;
+    let binModal = document.getElementById('binViewerModal');
+    if (binModal) binModal.style.display = 'none';
+
+    let targetKey = custName.toUpperCase();
+    let allocations = JSON.parse(localStorage.getItem('asp_allocations')) || {};
+    let custAllocs = allocations[targetKey];
+
+    if (!custAllocs || Object.keys(custAllocs).length === 0) {
+      UIManager.showCustomAlert("Notice", `There are no items currently reserved for ${targetKey}.`);
+      return;
+    }
+
+    document.getElementById('shipReservedCustomerName').innerText = targetKey;
+    let container = document.getElementById('shipReservedChecklistContainer');
+    let html = '';
+    let uniqueOrders = new Set();
+
+    Object.keys(custAllocs).sort().forEach(ref => {
+      let itemData = custAllocs[ref];
+      let dbItem = DatabaseManager.db.find(i => (i.sku || i.ref || '').toUpperCase() === ref.toUpperCase()) || { desc: "Unknown Item" };
+      if (itemData && Array.isArray(itemData.details)) {
+        itemData.details.forEach(det => {
+          if ((parseInt(det.qty, 10) || 0) > 0) {
+            if (det.orderNum) uniqueOrders.add(det.orderNum);
+            let pendingTag = String(det.pullStatus || '').toUpperCase().trim() === 'PENDING_PULL'
+              ? ` <span style="background:#fff3e0; color:#e65100; font-size:0.68rem; font-weight:700; padding:1px 5px; border-radius:3px;">⏳ Pending Pull</span>`
+              : '';
+            html += `
+              <div class="ship-reserved-row" style="display:flex; justify-content:space-between; align-items:center; padding:8px; border-bottom:1px solid #eee; gap:8px;">
+                <label style="display:flex; align-items:center; gap:8px; cursor:pointer; flex:1;">
+                  <input type="checkbox" class="ship-res-chk" data-ref="${ref}" data-lot="${det.lot || ''}" data-exp="${det.exp || ''}" data-order="${det.orderNum || ''}" data-max="${det.qty}">
+                  <div>
+                    <strong style="color:#0277bd;">${ref}</strong> (Reserved: ${det.qty})${pendingTag}${det.orderNum ? ` <span style="font-size:0.75rem; color:#555;">· Order: ${det.orderNum}</span>` : ''}<br>
+                    <span style="font-size:0.78rem; color: var(--text-main);">Lot: ${det.lot || 'N/A'} | Exp: ${det.exp || 'N/A'}</span><br>
+                    <span style="font-size:0.76rem; color: var(--text-main); opacity:0.8;">${dbItem.desc}</span>
+                  </div>
+                </label>
+                <div style="display:flex; flex-direction:column; align-items:center;">
+                  <label style="font-size:0.68rem; font-weight:bold; color:#555;">Pack Qty</label>
+                  <input type="number" value="${det.qty}" min="1" max="${det.qty}" style="width:68px; padding:5px; text-align:center; border:1px solid #ccc; border-radius:4px; font-weight:bold; color:#2e7d32;">
+                </div>
+              </div>`;
+          }
+        });
+      }
+    });
+
+    container.innerHTML = html || '<div style="text-align:center; padding:12px; color:#777;">No reserved lots available to pack.</div>';
+
+    let orderInput = document.getElementById('shipReservedOrderInput');
+    if (orderInput) {
+      orderInput.value = (uniqueOrders.size === 1) ? Array.from(uniqueOrders)[0] : '';
+    }
+
+    document.getElementById('modalShipReserved').style.display = 'flex';
+  },
+
+  processShipReserved(event) {
+    let custName = document.getElementById('shipReservedCustomerName') ? document.getElementById('shipReservedCustomerName').innerText.trim().toUpperCase() : '';
+    let orderNum = document.getElementById('shipReservedOrderInput') ? document.getElementById('shipReservedOrderInput').value.trim() : '';
+    let checkboxes = document.querySelectorAll('.ship-res-chk:checked');
+
+    if (checkboxes.length === 0) {
+      UIManager.showCustomAlert("Notice", "Please select at least one reserved item to pack.");
+      return;
+    }
+
+    // Resolve operator name cleanly across Workstation and Standard logins
+    let uName = '';
+    if (typeof AuthManager !== 'undefined' && AuthManager.isWorkstation) {
+      let sel = document.getElementById('userNameSelect');
+      uName = sel ? sel.value : '';
+    } else if (document.getElementById('userNameInput') && document.getElementById('userNameInput').value.trim()) {
+      uName = document.getElementById('userNameInput').value.trim();
+    } else if (typeof AuthManager !== 'undefined' && AuthManager.currentUser) {
+      uName = AuthManager.currentUser.name.split(' ')[0];
+    }
+    if (!uName) uName = localStorage.getItem('asp_user_name') || 'Operator';
+
+    // Resolve canonical display casing for customer name if present
+    let displayCust = custName;
+    if (typeof DatabaseManager !== 'undefined' && Array.isArray(DatabaseManager.customers)) {
+      let matchCust = DatabaseManager.customers.find(c => String(c).toUpperCase().trim() === custName);
+      if (matchCust) displayCust = matchCust;
+    }
+
+    const nowObj = new Date();
+    this.sessionId = Date.now().toString();
+    this.isSessionActive = true;
+    this.isManifestEnabled = false;
+    this.expectedManifest = [];
+    this.pendingNewItems = [];
+    this.pendingFieldUpdates = [];
+    this.currentUserName = uName;
+    this.currentOrderNum = orderNum;
+    this.currentWorkflowType = 'Picking & Packing';
+    this.currentItemAction = 'Pack & Ship';
+    this.currentSessionName = displayCust + (orderNum ? ` (${orderNum})` : '');
+    this.sessionDateStr = `${nowObj.getFullYear()}.${String(nowObj.getMonth() + 1).padStart(2, '0')}.${String(nowObj.getDate()).padStart(2, '0')}`;
+    this.sessionStartStr = nowObj.toLocaleTimeString();
+
+    let packedObjects = [];
+    checkboxes.forEach(chk => {
+      let ref = String(chk.getAttribute('data-ref') || '').toUpperCase().trim();
+      let lot = String(chk.getAttribute('data-lot') || '').trim();
+      let exp = String(chk.getAttribute('data-exp') || '').trim();
+      let rowOrder = String(chk.getAttribute('data-order') || '').trim();
+      let maxQty = parseInt(chk.getAttribute('data-max'), 10) || 0;
+
+      let rowWrapper = chk.closest('.ship-reserved-row');
+      let qtyInput = rowWrapper ? rowWrapper.querySelector('input[type="number"]') : null;
+      let packQty = qtyInput ? parseInt(qtyInput.value, 10) : maxQty;
+      if (isNaN(packQty) || packQty <= 0) return;
+      if (packQty > maxQty) packQty = maxQty;
+
+      let dbItem = (typeof DatabaseManager !== 'undefined' && Array.isArray(DatabaseManager.db))
+        ? DatabaseManager.db.find(i => DatabaseManager.getItemSku(i) === ref)
+        : null;
+      let effectiveOrder = orderNum || rowOrder;
+      let cTagCombined = displayCust + (effectiveOrder ? ` - ${effectiveOrder}` : '');
+
+      packedObjects.push({
+        actionTag: 'Pack & Ship',
+        gtin: dbItem ? (dbItem.gtin || '') : '',
+        ref: ref,
+        lot: (lot && lot !== 'N/A') ? lot : 'NO_LOT',
+        version: '',
+        exp: (exp && exp !== 'N/A') ? exp : 'NO_EXP',
+        mfr: dbItem ? (DatabaseManager.getItemVendor(dbItem) || 'UNKNOWN') : 'UNKNOWN',
+        desc: dbItem ? (DatabaseManager.getItemDesc(dbItem) || '') : '',
+        price: dbItem ? (dbItem.price || '$0.00') : '$0.00',
+        qty: packQty,
+        rawScanLines: [],
+        isNew: false,
+        customerTag: cTagCombined,
+        orderNum: effectiveOrder,
+        sessionId: this.sessionId,
+        itemNote: 'Packed from Reserved Bin'
+      });
+    });
+
+    if (packedObjects.length === 0) return;
+    this.scannedObjects = packedObjects;
+
+    // Persist session state so refresh/rescue & scanning continuity work seamlessly
+    localStorage.setItem('asp_session_id', this.sessionId);
+    localStorage.setItem('asp_session_is_active', 'true');
+    localStorage.setItem('asp_manifest_enabled', 'false');
+    localStorage.setItem('asp_active_manifest', JSON.stringify([]));
+    localStorage.setItem('asp_user_name', this.currentUserName);
+    localStorage.setItem('asp_session_name', this.currentSessionName);
+    localStorage.setItem('asp_order_num', this.currentOrderNum);
+    localStorage.setItem('asp_workflow_type', this.currentWorkflowType);
+    localStorage.setItem('asp_session_start_str', this.sessionStartStr);
+    localStorage.setItem('asp_session_date_str', this.sessionDateStr);
+    localStorage.setItem('asp_session_scanned_objects', JSON.stringify(this.scannedObjects));
+    localStorage.setItem('asp_pending_new_items', JSON.stringify([]));
+    localStorage.setItem('asp_pending_updates', JSON.stringify([]));
+
+    // Configure scanning screen rows cleanly in case user clicks "Back to Scanning" to add an extra item
+    let destRow = document.getElementById('rowItemDestination');
+    let tagRow = document.getElementById('rowCustomerTag');
+    let chkBundle = document.getElementById('chkIsBundle');
+    if (destRow) destRow.style.display = 'none';
+    if (tagRow) tagRow.style.display = 'none';
+    if (chkBundle && chkBundle.parentElement) chkBundle.parentElement.style.display = 'none';
+
+    document.getElementById('modalShipReserved').style.display = 'none';
+    ['screenSetup', 'screenAuditHub', 'screenReports', 'screenDbEditor', 'screenArchive'].forEach(id => {
+      let el = document.getElementById(id);
+      if (el) el.style.display = 'none';
+    });
+
+    if (typeof UIManager !== 'undefined' && UIManager.lockCheatCodes) UIManager.lockCheatCodes();
+    this.updateHeaderBanners();
+    this.saveToArchive('Pending');
+    this.goToSummaryScreen();
   }
 };
 /* =======================================================================
